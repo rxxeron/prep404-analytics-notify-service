@@ -1,9 +1,31 @@
 import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import { Pool } from 'pg';
 import { StreakService } from '../services/streak.service';
+import { SupabaseAuthVerificationError, verifySupabaseAccessToken } from '../services/supabase_auth.service';
 
 interface StreakRouteOptions {
   db: Pool;
+}
+
+async function resolveVerifiedCandidateId(request: FastifyRequest, reply: FastifyReply): Promise<string | null> {
+  const bearer = request.headers.authorization?.match(/^Bearer\s+(.+)$/i)?.[1];
+  if (!bearer) {
+    await reply.status(401).send({
+      success: false,
+      error: 'Authentication required to access streak data.',
+    });
+    return null;
+  }
+  try {
+    return (await verifySupabaseAccessToken(bearer)).id;
+  } catch (err) {
+    const statusCode = err instanceof SupabaseAuthVerificationError ? err.statusCode : 503;
+    await reply.status(statusCode).send({
+      success: false,
+      error: err instanceof Error ? err.message : 'Unable to verify candidate session.',
+    });
+    return null;
+  }
 }
 
 export async function streakRoutes(fastify: FastifyInstance, options: StreakRouteOptions) {
@@ -11,25 +33,13 @@ export async function streakRoutes(fastify: FastifyInstance, options: StreakRout
   const streakService = new StreakService(db);
 
   /**
-   * GET /api/v1/user/streak
-   * Retrieves full DB-persisted streak metrics, scoreboard, and chronological timeline
+   * GET /api/v1/user/streak (P0-2: Verified candidate identity only; ignores query.userId)
    */
   fastify.get(
     '/api/v1/user/streak',
-    async (request: FastifyRequest<{ Querystring: { userId?: string } }>, reply: FastifyReply) => {
-      let userId = request.query.userId;
-
-      // Extract user id from token if present and not passed in query
-      if (!userId && (request as any).user?.id) {
-        userId = (request as any).user.id;
-      }
-
-      if (!userId) {
-        return reply.status(400).send({
-          success: false,
-          error: 'User ID is required',
-        });
-      }
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const userId = await resolveVerifiedCandidateId(request, reply);
+      if (!userId) return;
 
       try {
         const details = await streakService.getStreakDetails(userId);
@@ -48,31 +58,24 @@ export async function streakRoutes(fastify: FastifyInstance, options: StreakRout
   );
 
   /**
-   * POST /api/v1/user/streak/record
-   * Manually record study practice activity (e.g. from question bank or mistake vault)
+   * POST /api/v1/user/streak/record (P0-2: Verified identity + bounded single-practice increment)
    */
   fastify.post(
     '/api/v1/user/streak/record',
+    { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } },
     async (
       request: FastifyRequest<{
-        Body: { userId?: string; questionsCount?: number; examsCount?: number };
+        Body: { questionsCount?: number; examsCount?: number };
       }>,
       reply: FastifyReply
     ) => {
-      let userId = request.body?.userId;
-      if (!userId && (request as any).user?.id) {
-        userId = (request as any).user.id;
-      }
+      const userId = await resolveVerifiedCandidateId(request, reply);
+      if (!userId) return;
 
-      if (!userId) {
-        return reply.status(400).send({
-          success: false,
-          error: 'User ID is required',
-        });
-      }
-
-      const qCount = request.body?.questionsCount ?? 1;
-      const examCount = request.body?.examsCount ?? 0;
+      // Clamp client-reported practice counts to prevent streak/question inflation
+      const rawQ = Number(request.body?.questionsCount ?? 1);
+      const qCount = Number.isFinite(rawQ) ? Math.min(5, Math.max(1, Math.trunc(rawQ))) : 1;
+      const examCount = 0; // Authoritative exam completions are recorded server-side on exam submission
 
       try {
         const details = await streakService.recordActivity(userId, qCount, examCount);

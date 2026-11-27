@@ -6,10 +6,18 @@ import { RedisService } from '../redis/redis.service';
 import { SupabaseAuthVerificationError, verifySupabaseAccessToken } from '../services/supabase_auth.service';
 import { recordLearnerEvent } from '../services/learner_analytics.service';
 
+function detectUniversityCode(explicitCode?: string | null, examTitle?: string | null, examId?: string | null): string {
+  const raw = `${explicitCode || ''} ${examTitle || ''} ${examId || ''}`.toUpperCase();
+  for (const code of ['BRACU', 'NSU', 'AUST', 'AIUB', 'EWU', 'IUB', 'UIU', 'UAP', 'DIU', 'BUET', 'DU']) {
+    if (raw.includes(code) || (code === 'BRACU' && raw.includes('BRAC'))) return code;
+  }
+  return explicitCode?.toUpperCase() || 'GENERAL';
+}
+
 export const learnerAnalyticsRoutes: FastifyPluginAsync<{ db: Pool; redis?: RedisService }> = async (app: FastifyInstance, { db, redis }) => {
   const resolveUser = async (req: any, reply: any): Promise<string | null> => {
     const token = req.headers.authorization?.match(/^Bearer\s+(.+)$/i)?.[1];
-    if (!token) { reply.code(401).send({ error: 'Sign in to manage analytics consent.' }); return null; }
+    if (!token) { reply.code(401).send({ error: 'Sign in to access learner analytics.' }); return null; }
     try { return (await verifySupabaseAccessToken(token)).id; }
     catch (error) {
       const status = error instanceof SupabaseAuthVerificationError ? error.statusCode : 503;
@@ -17,6 +25,95 @@ export const learnerAnalyticsRoutes: FastifyPluginAsync<{ db: Pool; redis?: Redi
       return null;
     }
   };
+
+  // Server-computed Exam Submissions & Script History for Flutter ExamHistoryScreen
+  app.get('/api/v1/user/analytics-submissions', async (req, reply) => {
+    const userId = await resolveUser(req, reply);
+    if (!userId) return;
+
+    try {
+      const [subRes, outcomesRes] = await Promise.all([
+        db.query(`
+          SELECT
+            es.id,
+            es.exam_id AS "examId",
+            es.score,
+            es.correct_count AS "correctCount",
+            es.wrong_count AS "wrongCount",
+            es.unanswered_count AS "unansweredCount",
+            es.time_taken_seconds AS "timeTakenSeconds",
+            es.answers,
+            es.questions_snapshot AS "questionsSnapshot",
+            es.is_practice AS "isPractice",
+            es.submitted_at AS "submittedAt",
+            e.title AS "examTitle",
+            e.track AS "examTrack",
+            e.total_marks AS "totalMarks",
+            COALESCE(e.negative_mark_per_question, 0.0) AS "negativeMarkPerQuestion",
+            u.code AS "universityCode"
+          FROM public.exam_submissions es
+          LEFT JOIN public.exams e ON e.id = es.exam_id
+          LEFT JOIN public.universities u ON u.id = e.target_university_id
+          WHERE es.user_id = $1::uuid
+          ORDER BY es.submitted_at DESC
+          LIMIT 100;
+        `, [userId]),
+        db.query(`
+          SELECT
+            COUNT(*) FILTER (WHERE last_outcome = 'mistake')::int AS "totalMistakes",
+            COUNT(*) FILTER (WHERE last_outcome = 'skipped')::int AS "totalSkipped"
+          FROM public.exam_question_outcomes
+          WHERE user_id = $1::uuid;
+        `, [userId]).catch(() => ({ rows: [{ totalMistakes: 0, totalSkipped: 0 }] })),
+      ]);
+
+      const submissions = subRes.rows.map((row: any) => {
+        const score = Number(row.score ?? 0);
+        const totalMarks = Number(row.totalMarks ?? 50) || 50;
+        const correctCount = Number(row.correctCount ?? 0);
+        const wrongCount = Number(row.wrongCount ?? 0);
+        const skippedCount = Number(row.unansweredCount ?? 0);
+        const totalQuestions = (correctCount + wrongCount + skippedCount) || 25;
+        const negPerQ = Number(row.negativeMarkPerQuestion ?? 0);
+        const uCode = detectUniversityCode(row.universityCode || row.examTrack, row.examTitle, row.examId);
+
+        return {
+          id: row.id,
+          examId: row.examId,
+          title: row.examTitle || 'Admission Model Test',
+          score,
+          totalMarks,
+          totalQuestions,
+          correctCount,
+          wrongCount,
+          negativeMark: Number((wrongCount * negPerQ).toFixed(2)),
+          skippedCount,
+          timeTakenSeconds: Number(row.timeTakenSeconds ?? 0),
+          rank: 1,
+          totalCandidates: 1,
+          isPassed: score >= totalMarks * 0.4,
+          questions: Array.isArray(row.questionsSnapshot) ? row.questionsSnapshot : [],
+          userAnswers: row.answers && typeof row.answers === 'object' ? row.answers : {},
+          universityCode: uCode,
+          isPractice: Boolean(row.isPractice),
+          submittedAt: row.submittedAt,
+        };
+      });
+
+      const vault = outcomesRes.rows[0] || { totalMistakes: 0, totalSkipped: 0 };
+      return reply.send({
+        success: true,
+        submissions,
+        vaultSummary: {
+          totalMistakes: Number(vault.totalMistakes ?? 0),
+          totalSkipped: Number(vault.totalSkipped ?? 0),
+        },
+      });
+    } catch (error) {
+      req.log.error({ err: error }, 'Unable to load candidate exam submissions');
+      return reply.code(503).send({ error: 'Exam history is temporarily unavailable.' });
+    }
+  });
 
   app.get('/api/v1/user/analytics-consent', async (req, reply) => {
     const userId = await resolveUser(req, reply); if (!userId) return;
@@ -55,7 +152,6 @@ export const learnerAnalyticsRoutes: FastifyPluginAsync<{ db: Pool; redis?: Redi
     finally { client.release(); }
   });
 
-  // This endpoint only accepts the fixed app-open event and derives identity from the verified token.
   app.post('/api/v1/user/analytics-events/app-open', async (req, reply) => {
     const userId = await resolveUser(req, reply); if (!userId) return;
     const parsed = z.object({

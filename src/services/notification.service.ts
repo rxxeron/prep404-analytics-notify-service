@@ -18,6 +18,18 @@ export interface NotificationPayload {
 function initFirebase(): boolean {
   if (getApps().length > 0) return true;
   try {
+    const inlineJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
+    if (inlineJson) {
+      const decoded = inlineJson.startsWith('{')
+        ? inlineJson
+        : Buffer.from(inlineJson, 'base64').toString('utf8');
+      const serviceAccount = JSON.parse(decoded);
+      initializeApp({
+        credential: cert(serviceAccount),
+      });
+      return true;
+    }
+
     const credPath =
       process.env.FIREBASE_SERVICE_ACCOUNT_PATH ||
       path.resolve(__dirname, '../../service-account.json');
